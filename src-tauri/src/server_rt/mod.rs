@@ -223,6 +223,7 @@ async fn ws_handler(
 }
 
 async fn ws_loop(st: Arc<ServerState>, socket: WebSocket) {
+  browser::on_ws_opened();
   let mut rx = st.app.event_sender().subscribe();
   let (mut sender, mut receiver) = socket.split();
   loop {
@@ -254,6 +255,7 @@ async fn ws_loop(st: Arc<ServerState>, socket: WebSocket) {
       }
     }
   }
+  browser::on_ws_closed();
 }
 
 // ---------------------------------------------------------------------------

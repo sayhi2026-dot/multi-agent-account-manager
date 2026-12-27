@@ -41,6 +41,14 @@
   在有活动账号浏览器时在服务端页面内打开（本地回调端口在服务器上可达）。
   `cue://` 等自定义 scheme 跳转被拦截为 `OAuthCallback` 事件。
 - **通知**：`send_system_notification` → 浏览器 `Notification API` + 右下角 toast。
+- **省 CPU**：只有存在已连接的 `/ws` 观看者且页面可见时才开 screencast；最后一个观看者断开
+  或标签页隐藏（`vis` 消息）即停帧，切回/可见时恢复。`/api/view/state` 带远端视口宽高
+  （`w`/`h`），前端在首帧前就按正确比例绘制 canvas，点击坐标 1:1 映射。
+- **多标签/弹窗**：除 `window.open` 与 `a[target=_blank]`，还拦截 `form[target=_blank]`；
+  探针循环定期扫 `/json/list`，把意外产生的额外标签页「收编」为主页面跳转并关闭。
+- **外部链接**：普通外链在用户本机新标签打开（弹窗被拦时右下角给可点击链接）；
+  仅 OAuth 授权链接（`accounts.google.com`/`auth.openai.com`/带 localhost redirect_uri 等）
+  在服务端账号浏览器内打开。
 
 ## 构建
 

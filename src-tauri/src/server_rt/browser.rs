@@ -211,6 +211,8 @@ struct BrowserProc {
 struct AccountSession {
   uuid: String,
   provider_id: String,
+  port: u16,
+  page_ws: String,
   switch_seq: AtomicU64,
   view_instance_id: AtomicU64,
   cdp: Arc<Cdp>,
@@ -219,6 +221,8 @@ struct AccountSession {
   last_used: AtomicU64,
   /// Evicted / deleted: pump & probe loops exit.
   stopped: AtomicBool,
+  /// last screencast viewport size (deviceWidth, deviceHeight)
+  viewport: Mutex<(u32, u32)>,
   /// download guid -> suggested filename (from Browser.downloadWillBegin)
   downloads: Mutex<HashMap<String, String>>,
 }
@@ -239,6 +243,37 @@ fn state() -> &'static Mutex<BrowserState> {
       active_uuid: None,
     })
   })
+}
+
+// ---------------------------------------------------------------------------
+// frame streaming gate: only stream while a viewer is connected & visible
+// ---------------------------------------------------------------------------
+
+static VIEWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STREAM_VISIBLE: AtomicBool = AtomicBool::new(true);
+
+pub fn on_ws_opened() {
+  let n = VIEWERS.fetch_add(1, Ordering::SeqCst) + 1;
+  if n == 1 && STREAM_VISIBLE.load(Ordering::SeqCst) {
+    if let Some(sess) = active_session() {
+      start_screencast(&sess);
+    }
+  }
+}
+
+pub fn on_ws_closed() {
+  let prev = VIEWERS.fetch_sub(1, Ordering::SeqCst);
+  if prev <= 1 {
+    if let Some(sess) = active_session() {
+      stop_screencast(&sess);
+    }
+  }
+}
+
+fn maybe_start_screencast(sess: &AccountSession) {
+  if VIEWERS.load(Ordering::SeqCst) > 0 && STREAM_VISIBLE.load(Ordering::SeqCst) {
+    start_screencast(sess);
+  }
 }
 
 fn data_dir(app: &AppHandle) -> PathBuf {
@@ -489,8 +524,56 @@ const SAME_PAGE_OPEN_JS: &str = r#"(() => {
         if (a && a.href) { e.preventDefault(); window.location.href = a.href; }
       } catch (err) {}
     }, true);
+    document.addEventListener('submit', function (e) {
+      try {
+        const f = e.target;
+        if (f && f.tagName === 'FORM' && (f.target === '_blank' || f.getAttribute('target') === '_blank')) {
+          f.target = '_self';
+        }
+      } catch (err) {}
+    }, true);
   } catch (e) {}
 })();"#;
+
+/// If the page managed to spawn real extra tabs/popups (window.open from a
+/// frame, target=_blank on dynamically created links...), adopt the first one
+/// into the main page and close the rest so the single streamed page stays in
+/// sync with what the user sees.
+async fn sweep_extra_tabs(sess: &Arc<AccountSession>) {
+  let Ok(list) = get_json(format!("http://127.0.0.1:{}/json/list", sess.port)).await else {
+    return;
+  };
+  let Some(arr) = list.as_array() else {
+    return;
+  };
+  let mut adopted = false;
+  for t in arr {
+    if t.get("type").and_then(|v| v.as_str()) != Some("page") {
+      continue;
+    }
+    let ws = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()).unwrap_or("");
+    if ws == sess.page_ws {
+      continue;
+    }
+    let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if !adopted && (url.starts_with("http://") || url.starts_with("https://")) && url != "about:blank" {
+      adopted = true;
+      let _ = sess.cdp.call("Page.navigate", json!({ "url": url })).await;
+    }
+    if !id.is_empty() {
+      if let Ok(client) = crate::platform::new_reqwest_client_builder_insecure_http1()
+        .timeout(Duration::from_secs(3))
+        .build()
+      {
+        let _ = client
+          .get(format!("http://127.0.0.1:{}/json/close/{id}", sess.port))
+          .send()
+          .await;
+      }
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------
 // identity probe
@@ -668,7 +751,7 @@ pub async fn open_account_session(
           url: existing_url,
         });
       }
-      start_screencast(&sess);
+      maybe_start_screencast(&sess);
       evict_warm_sessions(&uuid);
       return Ok(());
     }
@@ -792,10 +875,21 @@ pub async fn open_account_session(
     }
   }
 
+  let mut init_viewport = (0u32, 0u32);
+  if let Ok(Value::String(dims)) = cdp.eval("JSON.stringify([innerWidth, innerHeight])").await {
+    if let Ok(arr) = serde_json::from_str::<Vec<u32>>(&dims) {
+      if arr.len() == 2 && arr[0] > 0 && arr[1] > 0 {
+        init_viewport = (arr[0], arr[1]);
+      }
+    }
+  }
+
   let page_is_real = page_url.starts_with("http://") || page_url.starts_with("https://");
   let session = Arc::new(AccountSession {
     uuid: uuid.clone(),
     provider_id: payload.provider_id.clone(),
+    port,
+    page_ws: page_ws.clone(),
     switch_seq: AtomicU64::new(payload.switch_seq),
     view_instance_id: AtomicU64::new(payload.view_instance_id),
     cdp: Arc::clone(&cdp),
@@ -803,6 +897,7 @@ pub async fn open_account_session(
     entry_url: Mutex::new(payload.entry_url.trim().to_string()),
     last_used: AtomicU64::new(now_ms()),
     stopped: AtomicBool::new(false),
+    viewport: Mutex::new(init_viewport),
     downloads: Mutex::new(HashMap::new()),
   });
 
@@ -902,6 +997,13 @@ pub async fn open_account_session(
           };
           if is_active && !frame_data.is_empty() {
             let meta = params.get("metadata").cloned().unwrap_or(Value::Null);
+            {
+              let fw = meta.get("deviceWidth").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+              let fh = meta.get("deviceHeight").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+              if fw > 0 && fh > 0 {
+                *sess_evt.viewport.lock().unwrap_or_else(|e| e.into_inner()) = (fw, fh);
+              }
+            }
             app_evt.broadcast_event(
               "maam-frame",
               json!({
@@ -977,6 +1079,9 @@ pub async fn open_account_session(
       if sess_probe.stopped.load(Ordering::SeqCst) {
         break;
       }
+      if tick > 12 && tick % 4 == 0 {
+        sweep_extra_tabs(&sess_probe).await;
+      }
       let raw = match sess_probe
         .cdp
         .eval(crate::session_manager::SERVER_IDENTITY_PROBE_JS)
@@ -1033,7 +1138,7 @@ pub async fn open_account_session(
     }
   });
 
-  start_screencast(&session);
+  maybe_start_screencast(&session);
   evict_warm_sessions(&uuid);
 
   if page_is_real {
@@ -1281,6 +1386,15 @@ pub async fn handle_client_message(app: &AppHandle, text: &str) {
           .await;
       }
     }
+    "vis" => {
+      let visible = msg.get("visible").and_then(|v| v.as_bool()).unwrap_or(true);
+      STREAM_VISIBLE.store(visible, Ordering::SeqCst);
+      if visible {
+        maybe_start_screencast(&session);
+      } else {
+        stop_screencast(&session);
+      }
+    }
     "nav" => {
       if let Some(url) = msg.get("url").and_then(|v| v.as_str()) {
         if url.starts_with("http://") || url.starts_with("https://") {
@@ -1340,15 +1454,20 @@ pub fn active_state() -> Value {
     .as_ref()
     .and_then(|u| guard.sessions.get(u))
   {
-    Some(s) => json!({
-      "active": true,
-      "uuid": s.uuid,
-      "providerId": s.provider_id,
-      "seq": s.switch_seq.load(Ordering::SeqCst),
-      "viewInstanceId": s.view_instance_id.load(Ordering::SeqCst),
-      "url": s.url.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-      "warm": warm,
-    }),
+    Some(s) => {
+      let (vw, vh) = *s.viewport.lock().unwrap_or_else(|e| e.into_inner());
+      json!({
+        "active": true,
+        "uuid": s.uuid,
+        "providerId": s.provider_id,
+        "seq": s.switch_seq.load(Ordering::SeqCst),
+        "viewInstanceId": s.view_instance_id.load(Ordering::SeqCst),
+        "url": s.url.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        "w": vw,
+        "h": vh,
+        "warm": warm,
+      })
+    }
     None => json!({ "active": false, "warm": warm }),
   }
 }

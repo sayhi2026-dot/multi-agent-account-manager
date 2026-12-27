@@ -21,8 +21,8 @@ let ctx: CanvasRenderingContext2D | null = null;
 let urlLabel: HTMLDivElement | null = null;
 let statusLabel: HTMLSpanElement | null = null;
 let lastFrame: FramePayload | null = null;
-let remoteW = 1440;
-let remoteH = 900;
+let remoteW = 0;
+let remoteH = 0;
 let decoding = false;
 let pendingFrame: FramePayload | null = null;
 let styleInjected = false;
@@ -49,6 +49,7 @@ function injectStyle(): void {
   background: #0f172a; color: #fff; font-size: 12.5px; line-height: 1.45; box-shadow: 0 8px 28px rgba(15,23,42,.3);
   opacity: 0; transform: translateY(8px); transition: opacity .18s ease, transform .18s ease; pointer-events: none; }
 .rv-toast.show { opacity: 1; transform: translateY(0); }
+.rv-toast a { color: #93c5fd; text-decoration: underline; pointer-events: auto; word-break: break-all; }
 `;
   document.head.appendChild(style);
 }
@@ -73,6 +74,27 @@ function showToast(text: string): void {
   toastTimer = window.setTimeout(() => {
     toastEl?.classList.remove("show");
   }, 3200);
+}
+
+function showToastLink(text: string, url: string): void {
+  injectStyle();
+  if (!toastEl || !toastEl.isConnected) {
+    toastEl = document.createElement("div");
+    toastEl.className = "rv-toast";
+    document.body.appendChild(toastEl);
+  }
+  toastEl.textContent = text + " ";
+  const a = document.createElement("a");
+  a.href = url;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  a.textContent = url.length > 64 ? url.slice(0, 64) + "…" : url;
+  toastEl.appendChild(a);
+  toastEl.classList.add("show");
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastEl?.classList.remove("show");
+  }, 15000);
 }
 
 /** Trigger a browser download of a server-side file (saved media / remote browser download). */
@@ -281,8 +303,8 @@ function buildView(hole: HTMLElement): void {
   const cv = document.createElement("canvas");
   cv.className = "rv-canvas";
   cv.tabIndex = 0;
-  cv.width = remoteW;
-  cv.height = remoteH;
+  cv.width = remoteW > 0 ? remoteW : 1440;
+  cv.height = remoteH > 0 ? remoteH : 900;
   bindCanvas(cv);
   stage.appendChild(cv);
 
@@ -303,9 +325,21 @@ async function refreshState(): Promise<void> {
     if (!res.ok) return;
     const data = await res.json();
     const r = data?.result;
-    if (r && r.active && urlLabel) {
-      urlLabel.textContent = r.url || "about:blank";
-      urlLabel.title = r.url || "";
+    if (r && r.active) {
+      if (urlLabel) {
+        urlLabel.textContent = r.url || "about:blank";
+        urlLabel.title = r.url || "";
+      }
+      if (typeof r.w === "number" && r.w > 0 && typeof r.h === "number" && r.h > 0) {
+        remoteW = r.w;
+        remoteH = r.h;
+        // Before the first frame arrives, keep the canvas aspect ratio in sync
+        // with the remote viewport so click coordinates map 1:1.
+        if (canvas && canvas.width !== r.w && frameCount === 0) {
+          canvas.width = r.w;
+          canvas.height = r.h;
+        }
+      }
     }
   } catch {
     /* ignore */
@@ -336,7 +370,23 @@ export function initRemoteView(): void {
   });
   void listen<{ url?: string }>("maam-open-url", (ev) => {
     const url = ev.payload?.url;
-    if (url) window.open(url, "_blank", "noopener,noreferrer");
+    if (!url) return;
+    let win: Window | null = null;
+    try {
+      win = window.open(url, "_blank");
+      if (win) {
+        try {
+          win.opener = null;
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+    } catch {
+      win = null;
+    }
+    // Popup blocked (event-driven, no user gesture): show a clickable link.
+    showToastLink("请打开外部链接：", url);
   });
   void listen<{ filename?: string; url?: string }>("maam-download", (ev) => {
     const f = ev.payload;
@@ -358,6 +408,12 @@ export function initRemoteView(): void {
     document.removeEventListener("pointerdown", askPermission, true);
   };
   document.addEventListener("pointerdown", askPermission, true);
+  // Pause/resume the server-side frame stream with tab visibility so an
+  // unwatched tab does not burn CPU encoding screenshots.
+  document.addEventListener("visibilitychange", () => {
+    send({ type: "vis", visible: !document.hidden });
+  });
+  window.setTimeout(() => send({ type: "vis", visible: !document.hidden }), 1200);
   const observer = new MutationObserver(() => {
     scheduleMount();
   });

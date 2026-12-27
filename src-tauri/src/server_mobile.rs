@@ -340,11 +340,24 @@ pub async fn export_profile_cookies(
         })
       })
       .collect();
+    if std::env::var("MAAM_DEBUG").ok().as_deref() == Some("1") {
+      eprintln!(
+        "[maam] export_profile_cookies uuid={uuid} live=true out={} hosts={:?}",
+        out.len(),
+        allowed_hosts
+      );
+    }
     if !out.is_empty() {
       return Ok(out);
     }
   }
   let jar = load_jar(app, uuid);
+  if std::env::var("MAAM_DEBUG").ok().as_deref() == Some("1") {
+    eprintln!(
+      "[maam] export_profile_cookies uuid={uuid} live=none jar={}",
+      jar.len()
+    );
+  }
   Ok(
     jar
       .iter()
@@ -556,10 +569,41 @@ pub async fn delete_profile(app: &tauri::AppHandle, uuid: &str) -> Result<(), St
   Ok(())
 }
 
+/// True for OAuth authorize URLs that must complete inside the server-side
+/// account browser (their redirect targets localhost listeners on the server,
+/// or their cookies have to land in the account profile).
+fn looks_like_server_oauth(url: &str) -> bool {
+  let lower = url.to_ascii_lowercase();
+  let parsed = url::Url::parse(url).ok();
+  let host = parsed
+    .as_ref()
+    .and_then(|u| u.host_str())
+    .map(|h| h.to_ascii_lowercase())
+    .unwrap_or_default();
+  if matches!(
+    host.as_str(),
+    "accounts.google.com"
+      | "auth.openai.com"
+      | "auth0.openai.com"
+      | "login.microsoftonline.com"
+      | "login.live.com"
+      | "cue.im"
+      | "www.cue.im"
+  ) {
+    return true;
+  }
+  if lower.contains("redirect_uri=")
+    && (lower.contains("localhost") || lower.contains("127.0.0.1"))
+  {
+    return true;
+  }
+  false
+}
+
 pub async fn open_external_url(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
-  // When an account browser is open, run the URL inside it on the server: OAuth
-  // flows redirect to localhost callbacks that only exist on the server.
-  if crate::server_rt::browser::navigate_active(url) {
+  // OAuth flows run in the server account browser; ordinary links open in the
+  // user's own browser (a new tab in the UI).
+  if looks_like_server_oauth(url) && crate::server_rt::browser::navigate_active(url) {
     return Ok(());
   }
   crate::server_rt::browser::broadcast_open_url(app, url);
