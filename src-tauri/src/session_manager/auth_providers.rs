@@ -183,7 +183,7 @@ impl SessionManager {
   }
 
   pub(super) fn clear_pending_cue_login(&self, uuid: &str) {
-    #[cfg(any(desktop, target_os = "android"))]
+    #[cfg(any(desktop, target_os = "android", feature = "server"))]
     if let Ok(mut state) = self.cue_login_state.lock() {
       state.nonces.retain(|_, pending| pending.uuid != uuid);
     }
@@ -345,7 +345,7 @@ impl SessionManager {
     }
   }
 
-  #[cfg(any(desktop, target_os = "android"))]
+  #[cfg(any(desktop, target_os = "android", feature = "server"))]
   pub(crate) async fn handle_cue_desktop_callback(self: &Arc<Self>, app: &AppHandle, callback_url: &str) {
     let Ok(url) = Url::parse(callback_url.trim()) else {
       return;
@@ -464,7 +464,7 @@ impl SessionManager {
     raw_uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    #[cfg(any(desktop, target_os = "android"))]
+    #[cfg(any(desktop, target_os = "android", feature = "server"))]
     {
       let mut state = self.cue_login_state.lock().unwrap();
       state.nonces.retain(|_, pending| pending.uuid != uuid);
@@ -744,7 +744,7 @@ impl SessionManager {
     raw_uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    #[cfg(any(desktop, target_os = "android"))]
+    #[cfg(any(desktop, target_os = "android", feature = "server"))]
     let url = self
       .hark_login_state
       .lock()
@@ -758,7 +758,7 @@ impl SessionManager {
         .await
         .map_err(|e| format!("拉起系统浏览器失败: {e}"))??;
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", feature = "server"))]
     platform::mobile::open_auth_tab(app, &url).await?;
     #[cfg(target_os = "ios")]
     {
@@ -901,7 +901,7 @@ impl SessionManager {
 
     let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
-    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android", feature = "server"))]
     let auth_url = {
       let scheme = if cfg!(desktop) { "cuedev" } else { "cue" };
       format!(
@@ -918,7 +918,7 @@ impl SessionManager {
       return self.apply_cue_token_and_verify(app, &uuid, &token).await;
     }
 
-    #[cfg(any(target_os = "macos", windows, target_os = "android"))]
+    #[cfg(any(target_os = "macos", windows, target_os = "android", feature = "server"))]
     {
       #[cfg(desktop)]
       self.ensure_cue_listener(app).await?;
@@ -938,7 +938,7 @@ impl SessionManager {
         .await
         .map_err(|err| format!("拉起系统浏览器失败: {err}"))
         .and_then(|r| r);
-      #[cfg(target_os = "android")]
+      #[cfg(any(target_os = "android", feature = "server"))]
       let open_res = platform::mobile::open_auth_tab(app, &auth_url).await;
       if let Err(err) = open_res {
         self.cue_login_state.lock().unwrap().nonces.remove(&nonce);
@@ -985,7 +985,7 @@ impl SessionManager {
       return Ok(snap);
     }
 
-    #[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "android", feature = "server")))]
     {
       let _ = (app, nonce);
       Err("当前平台请点击「打开系统浏览器登录」，登录后粘贴 Token 或 Cookie".to_string())

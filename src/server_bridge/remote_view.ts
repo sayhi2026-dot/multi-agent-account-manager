@@ -45,12 +45,64 @@ function injectStyle(): void {
 .rv-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #0f172a08; overflow: hidden; }
 .rv-canvas { max-width: 100%; max-height: 100%; background: #fff; box-shadow: 0 4px 18px rgba(15,23,42,.12); outline: none; cursor: default; display: block; }
 .rv-canvas:focus { box-shadow: 0 0 0 2px #2563eb, 0 4px 18px rgba(15,23,42,.12); }
+.rv-toast { position: fixed; right: 18px; bottom: 18px; z-index: 9999; max-width: 340px; padding: 9px 14px; border-radius: 10px;
+  background: #0f172a; color: #fff; font-size: 12.5px; line-height: 1.45; box-shadow: 0 8px 28px rgba(15,23,42,.3);
+  opacity: 0; transform: translateY(8px); transition: opacity .18s ease, transform .18s ease; pointer-events: none; }
+.rv-toast.show { opacity: 1; transform: translateY(0); }
 `;
   document.head.appendChild(style);
 }
 
 function setStatus(text: string): void {
   if (statusLabel) statusLabel.textContent = text;
+}
+
+let toastEl: HTMLDivElement | null = null;
+let toastTimer: number | null = null;
+function showToast(text: string): void {
+  if (!text) return;
+  injectStyle();
+  if (!toastEl || !toastEl.isConnected) {
+    toastEl = document.createElement("div");
+    toastEl.className = "rv-toast";
+    document.body.appendChild(toastEl);
+  }
+  toastEl.textContent = text;
+  toastEl.classList.add("show");
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastEl?.classList.remove("show");
+  }, 3200);
+}
+
+/** Trigger a browser download of a server-side file (saved media / remote browser download). */
+export function triggerServerDownload(url: string, name?: string): void {
+  const a = document.createElement("a");
+  a.href = url;
+  if (name) a.download = name;
+  a.rel = "noopener";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  window.setTimeout(() => a.remove(), 1500);
+}
+
+function showSystemNotification(title: string, body: string): void {
+  const fire = () => {
+    try {
+      new Notification(title || "叠号", { body: body || "" });
+    } catch {
+      /* ignore */
+    }
+  };
+  if (typeof Notification === "undefined") return;
+  if (Notification.permission === "granted") {
+    fire();
+  } else if (Notification.permission === "default") {
+    void Notification.requestPermission().then((p) => {
+      if (p === "granted") fire();
+    });
+  }
 }
 
 function paint(): void {
@@ -286,6 +338,26 @@ export function initRemoteView(): void {
     const url = ev.payload?.url;
     if (url) window.open(url, "_blank", "noopener,noreferrer");
   });
+  void listen<{ filename?: string; url?: string }>("maam-download", (ev) => {
+    const f = ev.payload;
+    if (!f?.url) return;
+    triggerServerDownload(f.url, f.filename);
+    showToast(`正在下载：${f.filename || "文件"}`);
+  });
+  void listen<{ title?: string; body?: string }>("maam-notification", (ev) => {
+    const n = ev.payload;
+    if (!n) return;
+    showSystemNotification(n.title || "叠号", n.body || "");
+    showToast(`🔔 ${n.title || "通知"}${n.body ? `：${n.body}` : ""}`);
+  });
+  // Ask for notification permission on the first user gesture (browsers require it).
+  const askPermission = (): void => {
+    if (typeof Notification !== "undefined" && Notification.permission === "default") {
+      void Notification.requestPermission();
+    }
+    document.removeEventListener("pointerdown", askPermission, true);
+  };
+  document.addEventListener("pointerdown", askPermission, true);
   const observer = new MutationObserver(() => {
     scheduleMount();
   });

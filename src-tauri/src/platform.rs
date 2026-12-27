@@ -5064,7 +5064,7 @@ pub async fn delete_desktop_profile(
 #[cfg(desktop)]
 static CUE_CALLBACK_SERVER_ONCE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", feature = "server"))]
 static HARK_CALLBACK_SERVER_ONCE: tokio::sync::OnceCell<u16> = tokio::sync::OnceCell::const_new();
 
 #[cfg(desktop)]
@@ -5516,7 +5516,7 @@ pub fn parse_hark_callback_request(raw_http: &str) -> Option<(bool, HarkOAuthCal
   Some((false, payload))
 }
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", feature = "server"))]
 pub async fn ensure_hark_callback_listener<F, Fut>(on_callback: F) -> Result<u16, String>
 where
   F: Fn(HarkOAuthCallbackPayload) -> Fut + Send + Sync + 'static,

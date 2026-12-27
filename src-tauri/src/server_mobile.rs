@@ -557,11 +557,19 @@ pub async fn delete_profile(app: &tauri::AppHandle, uuid: &str) -> Result<(), St
 }
 
 pub async fn open_external_url(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
+  // When an account browser is open, run the URL inside it on the server: OAuth
+  // flows redirect to localhost callbacks that only exist on the server.
+  if crate::server_rt::browser::navigate_active(url) {
+    return Ok(());
+  }
   crate::server_rt::browser::broadcast_open_url(app, url);
   Ok(())
 }
 
 pub async fn open_auth_tab(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
+  if crate::server_rt::browser::navigate_active(url) {
+    return Ok(());
+  }
   crate::server_rt::browser::broadcast_open_url(app, url);
   Ok(())
 }

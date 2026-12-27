@@ -633,17 +633,17 @@ pub struct XiaodouSmsSendResponse {
   pub message: String,
 }
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", feature = "server"))]
 type CueLoginWaiter = tokio::sync::oneshot::Sender<Result<ManagerSnapshot, String>>;
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", feature = "server"))]
 struct PendingCueLogin {
   uuid: String,
   expires_at: std::time::Instant,
   waiter: CueLoginWaiter,
 }
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", feature = "server"))]
 #[derive(Default)]
 struct PendingCueLoginState {
   nonces: HashMap<String, PendingCueLogin>,
@@ -654,7 +654,7 @@ struct PendingHarkLogin {
   verifier: String,
   region: Option<String>,
   expires_at: std::time::Instant,
-  #[cfg(any(desktop, target_os = "android"))]
+  #[cfg(any(desktop, target_os = "android", feature = "server"))]
   browser_url: String,
 }
 
@@ -680,14 +680,14 @@ impl PendingHarkLoginState {
         verifier: started.pkce.verifier,
         region: started.region,
         expires_at: now + BROWSER_LOGIN_TIMEOUT,
-        #[cfg(any(desktop, target_os = "android"))]
+        #[cfg(any(desktop, target_os = "android", feature = "server"))]
         browser_url: started.browser_url.clone(),
       },
     );
     (started.pkce.nonce, started.browser_url)
   }
 
-  #[cfg(any(desktop, target_os = "android"))]
+  #[cfg(any(desktop, target_os = "android", feature = "server"))]
   fn browser_url(&self, uuid: &str) -> Option<String> {
     let now = std::time::Instant::now();
     self.nonces.values()
@@ -1153,7 +1153,7 @@ pub struct SessionManager {
   windows_cookie_read_semaphore: Arc<tokio::sync::Semaphore>,
   protocol_cookie_read_lock: tokio::sync::Mutex<()>,
   windows_protocol_cookie_cache: std::sync::Mutex<HashMap<AccountKey, (String, u64)>>,
-  #[cfg(any(desktop, target_os = "android"))]
+  #[cfg(any(desktop, target_os = "android", feature = "server"))]
   cue_login_state: std::sync::Mutex<PendingCueLoginState>,
   hark_login_state: std::sync::Mutex<PendingHarkLoginState>,
   dot_oauth_pending: std::sync::Mutex<Option<DotOAuthPending>>,
@@ -1336,7 +1336,7 @@ impl SessionManager {
       windows_cookie_read_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
       protocol_cookie_read_lock: tokio::sync::Mutex::new(()),
       windows_protocol_cookie_cache: std::sync::Mutex::new(HashMap::new()),
-      #[cfg(any(desktop, target_os = "android"))]
+      #[cfg(any(desktop, target_os = "android", feature = "server"))]
       cue_login_state: std::sync::Mutex::new(PendingCueLoginState::default()),
       hark_login_state: std::sync::Mutex::new(PendingHarkLoginState::default()),
       dot_oauth_pending: std::sync::Mutex::new(None),

@@ -3203,9 +3203,22 @@ async fn save_cached_media_to_downloads(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以保存附件".to_string());
   }
-  mgr
-    .save_cached_media_to_downloads(&app, cache_file, suggested_name)
-    .await
+  #[cfg(feature = "server")]
+  {
+    let saved = mgr
+      .save_cached_media_to_downloads(&app, cache_file, suggested_name.clone())
+      .await?;
+    return Ok(crate::server_rt::dl::register(
+      std::path::PathBuf::from(saved),
+      suggested_name.as_deref(),
+    ));
+  }
+  #[cfg(not(feature = "server"))]
+  {
+    mgr
+      .save_cached_media_to_downloads(&app, cache_file, suggested_name)
+      .await
+  }
 }
 
 #[tauri::command]
@@ -3222,9 +3235,22 @@ async fn save_media_url_to_downloads(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以保存附件".to_string());
   }
-  mgr
-    .save_media_url_to_downloads(&app, url, suggested_name, mime_type, provider_id, account_uuid)
-    .await
+  #[cfg(feature = "server")]
+  {
+    let saved = mgr
+      .save_media_url_to_downloads(&app, url, suggested_name.clone(), mime_type, provider_id, account_uuid)
+      .await?;
+    return Ok(crate::server_rt::dl::register(
+      std::path::PathBuf::from(saved),
+      suggested_name.as_deref(),
+    ));
+  }
+  #[cfg(not(feature = "server"))]
+  {
+    mgr
+      .save_media_url_to_downloads(&app, url, suggested_name, mime_type, provider_id, account_uuid)
+      .await
+  }
 }
 
 #[cfg(desktop)]

@@ -1,8 +1,17 @@
 /// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { initRemoteView } from "./server_bridge/remote_view";
+import { initRemoteView, triggerServerDownload } from "./server_bridge/remote_view";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
+
+function showSavedMediaNotice(savedPath: string): void {
+  if (savedPath.startsWith("/api/dl/")) {
+    triggerServerDownload(savedPath);
+    showInlineNotice(t("已开始下载"));
+    return;
+  }
+  showInlineNotice(t("已保存：{0}", savedPath));
+}
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -9046,6 +9055,11 @@ function sameAccountKey(a: AccountKey, b: AccountKey): boolean {
 
 function isMobilePlatform(platform: ManagerSnapshot["platform"] | undefined): boolean {
   return platform === "android" || platform === "ios";
+}
+
+/** True when the UI runs in a plain browser against the self-hosted server. */
+function isServerBrowser(): boolean {
+  return typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window);
 }
 
 function syncViewModeFromSnapshot(state: ManagerSnapshot | null): void {
@@ -21747,7 +21761,7 @@ function bindGroupMessageRegionEvents(
           cacheFile,
           suggestedName,
         });
-        showInlineNotice(t("已保存：{0}", savedPath));
+        showSavedMediaNotice(savedPath);
       } catch (err) {
         showInlineNotice(String(err));
       }
@@ -21788,7 +21802,7 @@ function bindGroupMessageRegionEvents(
           providerId,
           accountUuid,
         });
-        showInlineNotice(t("已保存：{0}", savedPath));
+        showSavedMediaNotice(savedPath);
       } catch (err) {
         showInlineNotice(String(err));
       } finally {
@@ -24501,7 +24515,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           cacheFile,
           suggestedName,
         });
-        showInlineNotice(t("已保存：{0}", savedPath));
+        showSavedMediaNotice(savedPath);
       } catch (err) {
         showInlineNotice(String(err));
       }
@@ -24542,7 +24556,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           providerId,
           accountUuid,
         });
-        showInlineNotice(t("已保存：{0}", savedPath));
+        showSavedMediaNotice(savedPath);
       } catch (err) {
         showInlineNotice(String(err));
       } finally {
@@ -25198,7 +25212,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     fallbackInputSel: string,
     onError: (msg: string) => void
   ) => {
-    if (isMobilePlatform(state.platform)) {
+    if (isMobilePlatform(state.platform) || isServerBrowser()) {
       document.querySelector<HTMLInputElement>(fallbackInputSel)?.click();
       return;
     }

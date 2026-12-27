@@ -2,6 +2,7 @@
 //! the web UI + JSON command API + event websocket over HTTP.
 
 pub mod browser;
+pub mod dl;
 mod dispatch;
 
 use std::collections::HashMap;
@@ -182,6 +183,10 @@ async fn cmd_handler(
     .get_webview("manager")
     .unwrap_or_else(|| tauri::Webview::new_stub("manager"));
   let args = if args.is_null() { json!({}) } else { args };
+  if cmd.starts_with("plugin:") {
+    // Pro/extension plugin commands do not exist in the server (community) build.
+    return Json(json!({ "ok": true, "result": Value::Null })).into_response();
+  }
   match dispatch::dispatch(&cmd, &args, &ctx, &webview).await {
     Ok(result) => Json(json!({ "ok": true, "result": result })).into_response(),
     Err(err) => {
@@ -329,6 +334,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
     .route("/api/logout", post(logout_post))
     .route("/api/view/state", get(view_state_handler))
     .route("/api/view/shot", get(view_shot_handler))
+    .route("/api/dl/{id}/{name}", get(dl::handle_download))
     .route("/ws", get(ws_handler))
     .fallback_service(
       ServeDir::new(&state.static_dir)
@@ -368,6 +374,7 @@ pub fn run_server() {
   let password = load_password(&data_dir);
 
   let app = AppHandle::new(data_dir.clone());
+  browser::reap_orphan_browsers(&app);
   app.register_webview(tauri::Webview::new_stub("manager"));
   let mgr = Arc::new(SessionManager::new(data_dir.clone()));
   app.manage(Arc::clone(&mgr));

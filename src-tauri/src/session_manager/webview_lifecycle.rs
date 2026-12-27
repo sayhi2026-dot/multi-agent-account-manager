@@ -4035,7 +4035,7 @@ impl SessionManager {
       self.authenticate_hark_on_ios(app, uuid, &provider, proxy_url.as_ref()).await;
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", feature = "server"))]
     {
       let mgr_cb = Arc::clone(self);
       let app_cb = app.clone();
@@ -4384,7 +4384,7 @@ impl SessionManager {
             mgr_hark.handle_hark_oauth_callback(&app_hark, payload).await;
           });
         } else {
-          #[cfg(target_os = "android")]
+          #[cfg(any(target_os = "android", feature = "server"))]
           if let Ok(parsed) = Url::parse(&trimmed) {
             if matches!(parsed.scheme(), "cue" | "cuedev") {
               let mgr_cue = Arc::clone(self);

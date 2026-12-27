@@ -7,7 +7,9 @@
 //! `MobileSessionEvent` stream the Android/iOS plugin uses:
 //! `PageCommitVisible`, `IdentityDetected`, `SessionFailed`, `ActivityClosed`.
 //!
-//! The page is streamed to the browser UI as JPEG frames over the event
+//! Browsers stay warm after switching away (like the desktop warm pool) up to
+//! `MAAM_WARM_MAX` (default 2) processes; the least recently used one is
+//! reaped. The page is streamed to the browser UI as JPEG frames over the event
 //! websocket (`maam-frame`) and accepts mouse/keyboard input back.
 
 use std::collections::HashMap;
@@ -197,7 +199,7 @@ impl Cdp {
 }
 
 // ---------------------------------------------------------------------------
-// browser process management
+// state
 // ---------------------------------------------------------------------------
 
 struct BrowserProc {
@@ -206,20 +208,25 @@ struct BrowserProc {
   proxy: Option<String>,
 }
 
-struct ActiveSession {
+struct AccountSession {
   uuid: String,
   provider_id: String,
-  switch_seq: u64,
-  view_instance_id: u64,
+  switch_seq: AtomicU64,
+  view_instance_id: AtomicU64,
   cdp: Arc<Cdp>,
   url: Mutex<String>,
-  title: Mutex<String>,
-  alive: AtomicBool,
+  entry_url: Mutex<String>,
+  last_used: AtomicU64,
+  /// Evicted / deleted: pump & probe loops exit.
+  stopped: AtomicBool,
+  /// download guid -> suggested filename (from Browser.downloadWillBegin)
+  downloads: Mutex<HashMap<String, String>>,
 }
 
 struct BrowserState {
   procs: HashMap<String, BrowserProc>,
-  active: Option<Arc<ActiveSession>>,
+  sessions: HashMap<String, Arc<AccountSession>>,
+  active_uuid: Option<String>,
 }
 
 static BROWSER: OnceLock<Mutex<BrowserState>> = OnceLock::new();
@@ -228,7 +235,8 @@ fn state() -> &'static Mutex<BrowserState> {
   BROWSER.get_or_init(|| {
     Mutex::new(BrowserState {
       procs: HashMap::new(),
-      active: None,
+      sessions: HashMap::new(),
+      active_uuid: None,
     })
   })
 }
@@ -245,6 +253,14 @@ fn now_ms() -> u64 {
     .duration_since(UNIX_EPOCH)
     .map(|d| d.as_millis() as u64)
     .unwrap_or(0)
+}
+
+fn warm_max() -> usize {
+  std::env::var("MAAM_WARM_MAX")
+    .ok()
+    .and_then(|v| v.trim().parse::<usize>().ok())
+    .filter(|n| *n >= 1)
+    .unwrap_or(2)
 }
 
 fn chrome_binary() -> Result<String, String> {
@@ -275,7 +291,7 @@ fn pick_free_port() -> u16 {
     .unwrap_or(0)
 }
 
-async fn get_json_blocking(url: String) -> Result<Value, String> {
+async fn get_json(url: String) -> Result<Value, String> {
   let client = crate::platform::new_reqwest_client_builder_insecure_http1()
     .timeout(Duration::from_secs(3))
     .build()
@@ -286,6 +302,10 @@ async fn get_json_blocking(url: String) -> Result<Value, String> {
 
 fn profile_dir(app: &AppHandle, uuid: &str) -> PathBuf {
   data_dir(app).join("browser-profiles").join(uuid)
+}
+
+fn downloads_dir(app: &AppHandle, uuid: &str) -> PathBuf {
+  data_dir(app).join("downloads").join(uuid)
 }
 
 /// Kill any leftover Chromium still holding this profile directory (e.g. from a
@@ -319,6 +339,51 @@ fn kill_stale_profile_chrome(dir: &std::path::Path) {
   }
   if killed {
     std::thread::sleep(Duration::from_millis(400));
+  }
+}
+
+/// Kill Chromium processes left over from a previous server run (they still
+/// hold our profile directories). Called once at server start-up.
+pub fn reap_orphan_browsers(app: &AppHandle) {
+  let root = data_dir(app).join("browser-profiles");
+  let needle = format!("--user-data-dir={}", root.display());
+  let my_pid = std::process::id() as i32;
+  let Ok(entries) = std::fs::read_dir("/proc") else {
+    return;
+  };
+  for e in entries.flatten() {
+    let name = e.file_name();
+    let name_s = name.to_string_lossy();
+    if !name_s.chars().all(|c| c.is_ascii_digit()) {
+      continue;
+    }
+    let pid: i32 = match name_s.parse() {
+      Ok(p) if p > 1 && p != my_pid => p,
+      _ => continue,
+    };
+    let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else {
+      continue;
+    };
+    let cmd = String::from_utf8_lossy(&cmd);
+    if cmd.contains(&needle) && !cmd.contains("--type=") {
+      unsafe {
+        libc::kill(pid, libc::SIGKILL);
+      }
+    }
+  }
+}
+
+fn kill_proc(uuid: &str) {
+  let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+  if let Some(sess) = guard.sessions.remove(uuid) {
+    sess.stopped.store(true, Ordering::SeqCst);
+  }
+  if let Some(mut proc) = guard.procs.remove(uuid) {
+    let _ = proc.child.kill();
+    let _ = proc.child.wait();
+  }
+  if guard.active_uuid.as_deref() == Some(uuid) {
+    guard.active_uuid = None;
   }
 }
 
@@ -409,6 +474,24 @@ fn ensure_proc(app: &AppHandle, uuid: &str, proxy: Option<&str>) -> Result<u16, 
   Ok(port)
 }
 
+const SAME_PAGE_OPEN_JS: &str = r#"(() => {
+  try {
+    const origOpen = window.open;
+    window.open = function (url) {
+      try {
+        if (url) { window.location.href = String(url); return null; }
+      } catch (e) {}
+      return origOpen ? origOpen.call(window, '', '_blank') : null;
+    };
+    document.addEventListener('click', function (e) {
+      try {
+        const a = e.target && e.target.closest && e.target.closest('a[target="_blank"]');
+        if (a && a.href) { e.preventDefault(); window.location.href = a.href; }
+      } catch (err) {}
+    }, true);
+  } catch (e) {}
+})();"#;
+
 // ---------------------------------------------------------------------------
 // identity probe
 // ---------------------------------------------------------------------------
@@ -448,7 +531,77 @@ fn parse_probe(raw: &str) -> Option<ProbeResult> {
 }
 
 // ---------------------------------------------------------------------------
-// session open / close
+// session helpers
+// ---------------------------------------------------------------------------
+
+fn stop_screencast(sess: &AccountSession) {
+  let cdp = Arc::clone(&sess.cdp);
+  tokio::spawn(async move {
+    let _ = cdp.call("Page.stopScreencast", json!({})).await;
+  });
+}
+
+fn start_screencast(sess: &AccountSession) {
+  let cdp = Arc::clone(&sess.cdp);
+  tokio::spawn(async move {
+    let _ = cdp
+      .call(
+        "Page.startScreencast",
+        json!({ "format": "jpeg", "quality": 60, "maxWidth": 1440, "maxHeight": 900, "everyNthFrame": 2 }),
+      )
+      .await;
+  });
+}
+
+fn active_session() -> Option<Arc<AccountSession>> {
+  let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+  guard
+    .active_uuid
+    .as_ref()
+    .and_then(|u| guard.sessions.get(u).cloned())
+}
+
+fn session_by_uuid(uuid: &str) -> Option<Arc<AccountSession>> {
+  let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+  guard.sessions.get(uuid).cloned()
+}
+
+fn evict_warm_sessions(keep_uuid: &str) {
+  let max = warm_max();
+  let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+  loop {
+    if guard.sessions.len() <= max {
+      break;
+    }
+    let victim = guard
+      .sessions
+      .iter()
+      .filter(|(k, _)| k.as_str() != keep_uuid && Some(k.as_str()) != guard.active_uuid.as_deref())
+      .min_by_key(|(_, s)| s.last_used.load(Ordering::SeqCst))
+      .map(|(k, _)| k.clone());
+    let Some(v) = victim else {
+      break;
+    };
+    if let Some(sess) = guard.sessions.remove(&v) {
+      sess.stopped.store(true, Ordering::SeqCst);
+    }
+    if let Some(mut proc) = guard.procs.remove(&v) {
+      let _ = proc.child.kill();
+      let _ = proc.child.wait();
+    }
+  }
+}
+
+fn emit_session_failed(switch_seq: u64, view_instance_id: u64, reason: &str) {
+  emit_session_event(&MobileSessionEvent::SessionFailed {
+    switch_seq,
+    view_instance_id,
+    reason: reason.to_string(),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// session open / close (with warm reuse)
 // ---------------------------------------------------------------------------
 
 pub async fn open_account_session(
@@ -457,21 +610,84 @@ pub async fn open_account_session(
 ) -> Result<(), String> {
   let uuid = payload.uuid.clone();
   let proxy = payload.proxy_url.clone();
-  let port = {
-    let app_c = app.clone();
-    let uuid_c = uuid.clone();
-    tokio::task::spawn_blocking(move || ensure_proc(&app_c, &uuid_c, proxy.as_deref()))
-      .await
-      .map_err(|e| e.to_string())??
-  };
+
+  // ---- warm reuse -------------------------------------------------------
+  if let Some(sess) = session_by_uuid(&uuid) {
+    let proc_alive = {
+      let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+      match guard.procs.get_mut(&uuid) {
+        Some(p) => {
+          matches!(p.child.try_wait(), Ok(None)) && p.proxy.as_deref() == proxy.as_deref()
+        }
+        None => false,
+      }
+    };
+    if proc_alive && !sess.stopped.load(Ordering::SeqCst) {
+      // stop the previously visible session's frame stream
+      let prev_active = {
+        let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_uuid.replace(uuid.clone())
+      };
+      if let Some(prev) = prev_active {
+        if prev != uuid {
+          if let Some(ps) = session_by_uuid(&prev) {
+            stop_screencast(&ps);
+          }
+        }
+      }
+      sess.switch_seq.store(payload.switch_seq, Ordering::SeqCst);
+      sess.view_instance_id.store(payload.view_instance_id, Ordering::SeqCst);
+      sess.last_used.store(now_ms(), Ordering::SeqCst);
+      let existing_url = sess.url.lock().unwrap_or_else(|e| e.into_inner()).clone();
+      let entry = payload.entry_url.trim().to_string();
+      let entry_changed = entry != *sess.entry_url.lock().unwrap_or_else(|e| e.into_inner());
+      if existing_url.is_empty() || entry_changed {
+        if !entry.is_empty() {
+          *sess.entry_url.lock().unwrap_or_else(|e| e.into_inner()) = entry.clone();
+        }
+        let url_to_open = if entry.is_empty() { "about:blank".to_string() } else { entry };
+        if let Err(err) = sess
+          .cdp
+          .call("Page.navigate", json!({ "url": url_to_open }))
+          .await
+        {
+          emit_session_failed(
+            payload.switch_seq,
+            payload.view_instance_id,
+            &format!("打开账号页面失败: {err}"),
+          );
+          return Err(format!("打开账号页面失败: {err}"));
+        }
+      } else {
+        // page is still loaded: tell the manager this session is committed
+        emit_session_event(&MobileSessionEvent::PageCommitVisible {
+          provider_id: payload.provider_id.clone(),
+          uuid: uuid.clone(),
+          switch_seq: payload.switch_seq,
+          view_instance_id: payload.view_instance_id,
+          url: existing_url,
+        });
+      }
+      start_screencast(&sess);
+      evict_warm_sessions(&uuid);
+      return Ok(());
+    }
+    // stale warm session -> drop it and open fresh
+    kill_proc(&uuid);
+  }
+
+  // ---- fresh open -------------------------------------------------------
+  let app_c = app.clone();
+  let uuid_c = uuid.clone();
+  let proxy_c = proxy.clone();
+  let port = tokio::task::spawn_blocking(move || ensure_proc(&app_c, &uuid_c, proxy_c.as_deref()))
+    .await
+    .map_err(|e| e.to_string())??;
 
   // wait for the devtools endpoint to come up
   let mut ready = false;
   for _ in 0..80 {
-    if get_json_blocking(format!("http://127.0.0.1:{port}/json/version"))
-      .await
-      .is_ok()
-    {
+    if get_json(format!("http://127.0.0.1:{port}/json/version")).await.is_ok() {
       ready = true;
       break;
     }
@@ -481,24 +697,23 @@ pub async fn open_account_session(
     return Err(format!("账号浏览器启动超时（端口 {port}）"));
   }
 
-  // find or create a page target
-  let list = get_json_blocking(format!("http://127.0.0.1:{port}/json/list")).await?;
-  let mut page_ws: Option<String> = None;
+  // find an existing page target (browser process reused after a restart) or
+  // create one
+  let list = get_json(format!("http://127.0.0.1:{port}/json/list")).await?;
+  let mut page_info: Option<(String, String)> = None; // (ws_url, current url)
   if let Some(arr) = list.as_array() {
     for t in arr {
       if t.get("type").and_then(|v| v.as_str()) == Some("page") {
-        page_ws = t
-          .get("webSocketDebuggerUrl")
-          .and_then(|v| v.as_str())
-          .map(|s| s.to_string());
-        if page_ws.is_some() {
+        if let Some(ws) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+          let cur = t.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+          page_info = Some((ws.to_string(), cur));
           break;
         }
       }
     }
   }
-  let page_ws = match page_ws {
-    Some(w) => w,
+  let (page_ws, page_url) = match page_info {
+    Some(v) => v,
     None => {
       let client = crate::platform::new_reqwest_client_builder_insecure_http1()
         .timeout(Duration::from_secs(5))
@@ -508,18 +723,18 @@ pub async fn open_account_session(
         .put(format!("http://127.0.0.1:{port}/json/new?about:blank"))
         .send()
         .await;
-      let list = get_json_blocking(format!("http://127.0.0.1:{port}/json/list")).await?;
-      list
-        .as_array()
-        .and_then(|arr| {
-          arr
-            .iter()
-            .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-            .and_then(|t| t.get("webSocketDebuggerUrl"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-        })
-        .ok_or_else(|| "未能创建账号浏览器页面".to_string())?
+      let list = get_json(format!("http://127.0.0.1:{port}/json/list")).await?;
+      let found = list.as_array().and_then(|arr| {
+        arr
+          .iter()
+          .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+          .and_then(|t| {
+            t.get("webSocketDebuggerUrl")
+              .and_then(|v| v.as_str())
+              .map(|ws| (ws.to_string(), String::new()))
+          })
+      });
+      found.ok_or_else(|| "未能创建账号浏览器页面".to_string())?
     }
   };
 
@@ -529,6 +744,20 @@ pub async fn open_account_session(
   cdp.call("Runtime.enable", json!({})).await?;
   let _ = cdp.call("Network.enable", json!({})).await;
   let _ = cdp.call("Page.bringToFront", json!({})).await;
+
+  // downloads from inside the account page go to <data>/downloads/<uuid>
+  let dl_dir = downloads_dir(app, &uuid);
+  let _ = std::fs::create_dir_all(&dl_dir);
+  let _ = cdp
+    .call(
+      "Browser.setDownloadBehavior",
+      json!({
+        "behavior": "allow",
+        "downloadPath": dl_dir.to_string_lossy(),
+        "eventsEnabled": true,
+      }),
+    )
+    .await;
 
   // Seed the browser profile with cookies imported earlier (cookie jar).
   for c in crate::server_mobile::jar_cdp_set_cookies(app, &uuid) {
@@ -542,6 +771,14 @@ pub async fn open_account_session(
         .await;
     }
   }
+  // Keep popups / target=_blank inside the same page so OAuth flows and links
+  // stay visible in the streamed view (like a mobile webview).
+  let _ = cdp
+    .call(
+      "Page.addScriptToEvaluateOnNewDocument",
+      json!({ "source": SAME_PAGE_OPEN_JS }),
+    )
+    .await;
   for script in [&payload.timezone_init_script, &payload.desktop_bridge_script] {
     if let Some(s) = script {
       if !s.trim().is_empty() {
@@ -555,31 +792,40 @@ pub async fn open_account_session(
     }
   }
 
-  let session = Arc::new(ActiveSession {
+  let page_is_real = page_url.starts_with("http://") || page_url.starts_with("https://");
+  let session = Arc::new(AccountSession {
     uuid: uuid.clone(),
     provider_id: payload.provider_id.clone(),
-    switch_seq: payload.switch_seq,
-    view_instance_id: payload.view_instance_id,
+    switch_seq: AtomicU64::new(payload.switch_seq),
+    view_instance_id: AtomicU64::new(payload.view_instance_id),
     cdp: Arc::clone(&cdp),
-    url: Mutex::new(String::new()),
-    title: Mutex::new(String::new()),
-    alive: AtomicBool::new(true),
+    url: Mutex::new(if page_is_real { page_url.clone() } else { String::new() }),
+    entry_url: Mutex::new(payload.entry_url.trim().to_string()),
+    last_used: AtomicU64::new(now_ms()),
+    stopped: AtomicBool::new(false),
+    downloads: Mutex::new(HashMap::new()),
   });
 
   {
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = guard.active.take() {
-      prev.alive.store(false, Ordering::SeqCst);
+    let prev = guard.active_uuid.replace(uuid.clone());
+    if let Some(prev) = prev {
+      if prev != uuid {
+        if let Some(ps) = guard.sessions.get(&prev).cloned() {
+          stop_screencast(&ps);
+        }
+      }
     }
-    guard.active = Some(Arc::clone(&session));
+    guard.sessions.insert(uuid.clone(), Arc::clone(&session));
   }
 
-  // event pump: navigation commits + dialogs + screencast frames
+  // ---- event pump ---------------------------------------------------------
   let app_evt = app.clone();
   let sess_evt = Arc::clone(&session);
   tokio::spawn(async move {
+    let mut last_custom_scheme_url = String::new();
     while let Some(msg) = evt_rx.recv().await {
-      if !sess_evt.alive.load(Ordering::SeqCst) {
+      if sess_evt.stopped.load(Ordering::SeqCst) {
         break;
       }
       let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -599,17 +845,48 @@ pub async fn open_account_session(
               emit_session_event(&MobileSessionEvent::PageCommitVisible {
                 provider_id: sess_evt.provider_id.clone(),
                 uuid: sess_evt.uuid.clone(),
-                switch_seq: sess_evt.switch_seq,
-                view_instance_id: sess_evt.view_instance_id,
+                switch_seq: sess_evt.switch_seq.load(Ordering::SeqCst),
+                view_instance_id: sess_evt.view_instance_id.load(Ordering::SeqCst),
                 url,
               });
             }
           }
         }
+        "Page.frameRequestedNavigation" | "Network.requestWillBeSent" => {
+          let url = if method == "Page.frameRequestedNavigation" {
+            params.get("url").and_then(|v| v.as_str()).unwrap_or("")
+          } else {
+            params
+              .get("request")
+              .and_then(|r| r.get("url"))
+              .and_then(|v| v.as_str())
+              .unwrap_or("")
+          };
+          if let Some((scheme, _)) = url.split_once(':') {
+            let scheme = scheme.to_ascii_lowercase();
+            let is_web = matches!(
+              scheme.as_str(),
+              "http" | "https" | "about" | "data" | "blob" | "file" | "view-source" | "javascript"
+                | "ws" | "wss" | "chrome" | "chrome-extension" | "chrome-devtools" | "devtools"
+                | "mailto" | "tel"
+            );
+            if !is_web && url.len() > scheme.len() + 2 && url != last_custom_scheme_url {
+              last_custom_scheme_url = url.to_string();
+              emit_session_event(&MobileSessionEvent::OAuthCallback {
+                url: url.to_string(),
+              });
+            }
+          }
+        }
         "Page.javascriptDialogOpening" => {
+          let accept = params
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(|t| t == "beforeunload" || t == "alert" || t == "confirm")
+            .unwrap_or(false);
           let _ = sess_evt
             .cdp
-            .call("Page.handleJavaScriptDialog", json!({ "accept": false }))
+            .call("Page.handleJavaScriptDialog", json!({ "accept": accept }))
             .await;
         }
         "Page.screencastFrame" => {
@@ -619,13 +896,17 @@ pub async fn open_account_session(
             .cdp
             .call("Page.screencastFrameAck", json!({ "sessionId": sid }))
             .await;
-          if !frame_data.is_empty() {
+          let is_active = {
+            let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_uuid.as_deref() == Some(sess_evt.uuid.as_str())
+          };
+          if is_active && !frame_data.is_empty() {
             let meta = params.get("metadata").cloned().unwrap_or(Value::Null);
             app_evt.broadcast_event(
               "maam-frame",
               json!({
                 "uuid": sess_evt.uuid,
-                "seq": sess_evt.switch_seq,
+                "seq": sess_evt.switch_seq.load(Ordering::SeqCst),
                 "data": frame_data,
                 "w": meta.get("deviceWidth").cloned().unwrap_or(json!(0)),
                 "h": meta.get("deviceHeight").cloned().unwrap_or(json!(0)),
@@ -634,18 +915,54 @@ pub async fn open_account_session(
             );
           }
         }
+        "Browser.downloadWillBegin" => {
+          if let Some(guid) = params.get("guid").and_then(|v| v.as_str()) {
+            let name = params
+              .get("suggestedFilename")
+              .and_then(|v| v.as_str())
+              .unwrap_or("download.bin")
+              .to_string();
+            sess_evt
+              .downloads
+              .lock()
+              .unwrap_or_else(|e| e.into_inner())
+              .insert(guid.to_string(), name);
+          }
+        }
+        "Browser.downloadProgress" => {
+          let state_str = params.get("state").and_then(|v| v.as_str()).unwrap_or("");
+          if state_str == "completed" {
+            if let Some(guid) = params.get("guid").and_then(|v| v.as_str()) {
+              let name = sess_evt
+                .downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(guid);
+              let dir = downloads_dir(&app_evt, &sess_evt.uuid);
+              let filename = name.unwrap_or_else(|| "download.bin".to_string());
+              let path = dir.join(&filename);
+              if path.exists() {
+                let url = crate::server_rt::dl::register(path, Some(&filename));
+                app_evt.broadcast_event(
+                  "maam-download",
+                  json!({ "filename": filename, "url": url }),
+                );
+              }
+            }
+          }
+        }
         _ => {}
       }
     }
   });
 
-  // probe loop: detect identity/quota on the loaded page and refresh it
+  // ---- probe loop: identity / quota detection ------------------------------
   let sess_probe = Arc::clone(&session);
   tokio::spawn(async move {
     let mut last_sent = String::new();
     let mut tick: u32 = 0;
     loop {
-      if !sess_probe.alive.load(Ordering::SeqCst) {
+      if sess_probe.stopped.load(Ordering::SeqCst) {
         break;
       }
       tick += 1;
@@ -657,7 +974,7 @@ pub async fn open_account_session(
         5000
       };
       tokio::time::sleep(Duration::from_millis(delay)).await;
-      if !sess_probe.alive.load(Ordering::SeqCst) {
+      if sess_probe.stopped.load(Ordering::SeqCst) {
         break;
       }
       let raw = match sess_probe
@@ -697,8 +1014,8 @@ pub async fn open_account_session(
       emit_session_event(&MobileSessionEvent::IdentityDetected {
         provider_id: sess_probe.provider_id.clone(),
         uuid: sess_probe.uuid.clone(),
-        switch_seq: sess_probe.switch_seq,
-        view_instance_id: sess_probe.view_instance_id,
+        switch_seq: sess_probe.switch_seq.load(Ordering::SeqCst),
+        view_instance_id: sess_probe.view_instance_id.load(Ordering::SeqCst),
         identity,
         avatar_url: if probe.avatar.is_empty() {
           None
@@ -716,16 +1033,20 @@ pub async fn open_account_session(
     }
   });
 
-  // start screencast (best-effort)
-  let cdp_sc = Arc::clone(&cdp);
-  tokio::spawn(async move {
-    let _ = cdp_sc
-      .call(
-        "Page.startScreencast",
-        json!({ "format": "jpeg", "quality": 60, "maxWidth": 1440, "maxHeight": 900, "everyNthFrame": 2 }),
-      )
-      .await;
-  });
+  start_screencast(&session);
+  evict_warm_sessions(&uuid);
+
+  if page_is_real {
+    // browser process survived a restart with the page still loaded
+    emit_session_event(&MobileSessionEvent::PageCommitVisible {
+      provider_id: payload.provider_id.clone(),
+      uuid: uuid.clone(),
+      switch_seq: payload.switch_seq,
+      view_instance_id: payload.view_instance_id,
+      url: page_url,
+    });
+    return Ok(());
+  }
 
   let entry = payload.entry_url.trim().to_string();
   let url_to_open = if entry.is_empty() {
@@ -737,84 +1058,74 @@ pub async fn open_account_session(
     .call("Page.navigate", json!({ "url": url_to_open }))
     .await
   {
-    let _ = emit_session_error(&session, &format!("打开账号页面失败: {err}"));
+    emit_session_failed(
+      payload.switch_seq,
+      payload.view_instance_id,
+      &format!("打开账号页面失败: {err}"),
+    );
     return Err(format!("打开账号页面失败: {err}"));
   }
   Ok(())
 }
 
-fn emit_session_error(session: &ActiveSession, reason: &str) -> Result<(), String> {
-  session.alive.store(false, Ordering::SeqCst);
-  emit_session_event(&MobileSessionEvent::SessionFailed {
-    switch_seq: session.switch_seq,
-    view_instance_id: session.view_instance_id,
-    reason: reason.to_string(),
-  });
-  Ok(())
-}
-
 pub fn update_account_title(_app: &AppHandle, _switch_seq: u64, _title: &str) {}
 
+/// Navigate the active account browser to `url` (used for OAuth flows that
+/// must hit localhost callbacks on the server). Returns false when no account
+/// browser session is active.
+pub fn navigate_active(url: &str) -> bool {
+  let Some(sess) = active_session() else {
+    return false;
+  };
+  let target = url.to_string();
+  tokio::spawn(async move {
+    let _ = sess
+      .cdp
+      .call("Page.navigate", json!({ "url": target }))
+      .await;
+  });
+  true
+}
+
 pub async fn eval_active_webview_js(
-  app: &AppHandle,
+  _app: &AppHandle,
   switch_seq: u64,
   script: &str,
 ) -> Result<(), String> {
-  let session = {
-    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-      .active
-      .as_ref()
-      .filter(|s| {
-        s.alive.load(Ordering::SeqCst) && (switch_seq == 0 || s.switch_seq == switch_seq)
-      })
-      .cloned()
-  };
-  let Some(session) = session else {
+  let Some(session) = active_session() else {
     return Err("当前没有活动的账号浏览器会话".to_string());
   };
-  let _ = app;
+  if switch_seq != 0 && session.switch_seq.load(Ordering::SeqCst) != switch_seq {
+    return Err("账号浏览器会话已切换".to_string());
+  }
   session.cdp.eval(script).await.map(|_| ())
 }
 
 pub async fn close_active_session(_app: &AppHandle, _switch_seq: u64) {
-  let session = {
+  let uuid = {
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    guard.active.take()
+    guard.active_uuid.take()
   };
-  if let Some(session) = session {
-    session.alive.store(false, Ordering::SeqCst);
-    let _ = session.cdp.call("Page.stopScreencast", json!({})).await;
-    let _ = session
-      .cdp
-      .call("Page.navigate", json!({ "url": "about:blank" }))
-      .await;
-    emit_session_event(&MobileSessionEvent::ActivityClosed {
-      switch_seq: session.switch_seq,
-      view_instance_id: session.view_instance_id,
-    });
-  }
+  let Some(uuid) = uuid else {
+    return;
+  };
+  let Some(sess) = session_by_uuid(&uuid) else {
+    return;
+  };
+  stop_screencast(&sess);
+  emit_session_event(&MobileSessionEvent::ActivityClosed {
+    switch_seq: sess.switch_seq.load(Ordering::SeqCst),
+    view_instance_id: sess.view_instance_id.load(Ordering::SeqCst),
+  });
 }
 
 pub async fn delete_profile(app: &AppHandle, uuid: &str) {
-  {
-    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(mut proc) = guard.procs.remove(uuid) {
-      let _ = proc.child.kill();
-      let _ = proc.child.wait();
-    }
-    if guard
-      .active
-      .as_ref()
-      .map(|s| s.uuid == uuid)
-      .unwrap_or(false)
-    {
-      guard.active = None;
-    }
-  }
+  kill_proc(uuid);
   let dir = profile_dir(app, uuid);
+  let dl = downloads_dir(app, uuid);
   let _ = tokio::task::spawn_blocking(move || {
     let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dl);
   })
   .await;
 }
@@ -825,14 +1136,9 @@ pub async fn delete_profile(app: &AppHandle, uuid: &str) {
 
 pub async fn live_cookies(app: &AppHandle, uuid: &str) -> Option<Vec<Value>> {
   let _ = app;
-  let session = {
-    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-      .active
-      .as_ref()
-      .filter(|s| s.uuid == uuid && s.alive.load(Ordering::SeqCst))
-      .cloned()
-  }?;
+  let session = active_session()
+    .filter(|s| s.uuid == uuid)
+    .or_else(|| session_by_uuid(uuid))?;
   let res = session.cdp.call("Network.getAllCookies", json!({})).await.ok()?;
   let arr = res.get("cookies")?.as_array()?.clone();
   let now = SystemTime::now()
@@ -857,15 +1163,7 @@ pub async fn live_cookies(app: &AppHandle, uuid: &str) -> Option<Vec<Value>> {
 
 pub async fn set_live_cookies(app: &AppHandle, uuid: &str, cookies: Vec<Value>) -> bool {
   let _ = app;
-  let session = {
-    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-      .active
-      .as_ref()
-      .filter(|s| s.uuid == uuid && s.alive.load(Ordering::SeqCst))
-      .cloned()
-  };
-  let Some(session) = session else {
+  let Some(session) = session_by_uuid(uuid) else {
     return false;
   };
   for c in cookies {
@@ -876,15 +1174,7 @@ pub async fn set_live_cookies(app: &AppHandle, uuid: &str, cookies: Vec<Value>) 
 
 pub async fn clear_live_cookies(app: &AppHandle, uuid: &str, hosts: Vec<String>) -> bool {
   let _ = app;
-  let session = {
-    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-      .active
-      .as_ref()
-      .filter(|s| s.uuid == uuid && s.alive.load(Ordering::SeqCst))
-      .cloned()
-  };
-  let Some(session) = session else {
+  let Some(session) = session_by_uuid(uuid) else {
     return false;
   };
   if let Ok(res) = session.cdp.call("Network.getAllCookies", json!({})).await {
@@ -927,11 +1217,7 @@ pub async fn handle_client_message(app: &AppHandle, text: &str) {
     return;
   };
   let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-  let session = {
-    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    guard.active.clone().filter(|s| s.alive.load(Ordering::SeqCst))
-  };
-  let Some(session) = session else {
+  let Some(session) = active_session() else {
     return;
   };
   match kind {
@@ -1015,17 +1301,12 @@ pub async fn handle_client_message(app: &AppHandle, text: &str) {
   }
 }
 
-
 // ---------------------------------------------------------------------------
 // read-only helpers for the HTTP layer (screenshot / state probes)
 // ---------------------------------------------------------------------------
 
 pub async fn capture_screenshot() -> Result<(String, String), String> {
-  let session = {
-    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    guard.active.clone().filter(|s| s.alive.load(Ordering::SeqCst))
-  };
-  let Some(session) = session else {
+  let Some(session) = active_session() else {
     return Err("当前没有活动的账号浏览器会话".to_string());
   };
   let title = session
@@ -1053,15 +1334,21 @@ pub async fn capture_screenshot() -> Result<(String, String), String> {
 
 pub fn active_state() -> Value {
   let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-  match guard.active.as_ref().filter(|s| s.alive.load(Ordering::SeqCst)) {
+  let warm = guard.sessions.len();
+  match guard
+    .active_uuid
+    .as_ref()
+    .and_then(|u| guard.sessions.get(u))
+  {
     Some(s) => json!({
       "active": true,
       "uuid": s.uuid,
       "providerId": s.provider_id,
-      "seq": s.switch_seq,
-      "viewInstanceId": s.view_instance_id,
+      "seq": s.switch_seq.load(Ordering::SeqCst),
+      "viewInstanceId": s.view_instance_id.load(Ordering::SeqCst),
       "url": s.url.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+      "warm": warm,
     }),
-    None => json!({ "active": false }),
+    None => json!({ "active": false, "warm": warm }),
   }
 }
