@@ -7096,8 +7096,11 @@ pub fn assign_child_to_kill_on_close_job(child: &std::process::Child) {
   }
 }
 
-#[cfg(mobile)]
+#[cfg(all(mobile, not(feature = "server")))]
 pub use tauri_plugin_account_session as mobile;
+
+#[cfg(all(mobile, feature = "server"))]
+pub use crate::server_mobile as mobile;
 
 #[cfg(test)]
 mod tests {

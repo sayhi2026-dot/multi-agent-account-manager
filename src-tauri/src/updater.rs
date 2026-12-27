@@ -1117,6 +1117,12 @@ pub async fn download_and_install_update(
     })
   }
 
+  #[cfg(all(feature = "server", not(target_os = "android"), not(target_os = "ios")))]
+  {
+    let _ = (filename, user_agent, validated_url);
+    Err("服务器版不支持在线自更新，请在 VPS 上更新服务端程序".to_string())
+  }
+
   #[cfg(desktop)]
   {
     let (dest_path, downloaded) = match download_to_updates_cache(

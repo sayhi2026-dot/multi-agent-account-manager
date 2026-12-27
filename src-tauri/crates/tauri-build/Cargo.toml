@@ -1,0 +1,8 @@
+[package]
+name = "tauri-build"
+version = "2.7.5"
+edition = "2021"
+
+[lib]
+name = "tauri_build"
+path = "src/lib.rs"

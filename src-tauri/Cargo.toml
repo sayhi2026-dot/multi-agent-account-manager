@@ -7,14 +7,25 @@ homepage = "https://diehao.ldjx7.qzz.io"
 
 [lib]
 name = "multi_agent_account_manager_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
+
+[features]
+default = []
+server = ["dep:axum", "dep:tower-http"]
+
+[workspace]
+members = ["crates/tauri", "crates/tauri-macros", "crates/tauri-build", "crates/tauri-plugin-notification"]
+
+[patch.crates-io]
+tauri = { path = "crates/tauri" }
+tauri-build = { path = "crates/tauri-build" }
+tauri-plugin-notification = { path = "crates/tauri-plugin-notification" }
 
 [build-dependencies]
 tauri-build = { version = "=2.7.5", features = [] }
 
 [dependencies]
 tauri = { version = "=2.12.6", features = [] }
-tauri-plugin-account-session = { path = "plugins/account-session" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
@@ -44,18 +55,14 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
 
+libc = "0.2"
+axum = { version = "0.8", optional = true, features = ["ws"] }
+tower-http = { version = "0.6", optional = true, features = ["fs"] }
+
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "=2.12.6", features = ["unstable", "tray-icon", "image-png"] }
-tauri-plugin-dialog = "2"
-tauri-plugin-global-shortcut = "2.3.2"
-tauri-plugin-single-instance = "2"
-open = "5"
-xcap = "0.8"
-enigo = "0.6"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rustls-native-certs = "0.8"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
-arboard = { version = "3.6.1", default-features = false, features = ["image-data"] }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

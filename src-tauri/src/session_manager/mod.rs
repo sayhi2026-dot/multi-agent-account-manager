@@ -84,6 +84,7 @@ pub(super) struct CloudAutoPushState {
 
 mod webview_scripts;
 use webview_scripts::*;
+pub(crate) use webview_scripts::IDENTITY_PROBE_JS as SERVER_IDENTITY_PROBE_JS;
 
 mod accounts_proxy;
 mod auth_providers;

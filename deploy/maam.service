@@ -1,0 +1,17 @@
+[Unit]
+Description=Diehao (multi-agent account manager) browser server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/opt/maam/bin/maam-server
+Environment=MAAM_DATA_DIR=/opt/maam/data
+Environment=MAAM_STATIC_DIR=/opt/maam/web
+Environment=MAAM_BIND=127.0.0.1:8787
+Environment=MAAM_SECURE_COOKIES=1
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -27,6 +27,10 @@ mod session_manager;
 mod singbox_sidecar;
 mod site_adapters;
 mod storage;
+#[cfg(feature = "server")]
+pub mod server_mobile;
+#[cfg(feature = "server")]
+pub mod server_rt;
 mod sync_bundle;
 mod updater;
 mod welfare;
@@ -3996,6 +4000,7 @@ fn try_forward_cue_callback_from_cli() -> bool {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[cfg(not(feature = "server"))]
 pub fn run() {
   let _ = crate::platform::default_rustls_crypto_provider().install_default();
   #[cfg(desktop)]

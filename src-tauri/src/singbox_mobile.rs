@@ -77,6 +77,14 @@ fn android_engine_api() -> Result<&'static AndroidEngineApi, String> {
   .map_err(Clone::clone)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn engine_api() -> Result<(Start, Stop), String> {
+  Err("服务器版未内置 sing-box 移动内核".to_string())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn update_android_bypass_network(_network_handle: u64) {}
+
 #[cfg(target_os = "android")]
 fn engine_api() -> Result<(Start, Stop), String> {
   let api = android_engine_api()?;

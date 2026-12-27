@@ -1,4 +1,5 @@
 import { defineConfig, type Plugin } from "vite";
+import { fileURLToPath } from "node:url";
 
 const host = process.env.TAURI_DEV_HOST;
 
@@ -84,6 +85,12 @@ export default defineConfig({
   base: "./",
   clearScreen: false,
   plugins: [hotDistLoaderPlugin()],
+  resolve: {
+    alias: {
+      "@tauri-apps/api/core": fileURLToPath(new URL("./src/server_bridge/core.ts", import.meta.url)),
+      "@tauri-apps/api/event": fileURLToPath(new URL("./src/server_bridge/event.ts", import.meta.url)),
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,

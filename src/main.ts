@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { initRemoteView } from "./server_bridge/remote_view";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
@@ -35094,6 +35095,7 @@ function renderFatalBootstrapError(error: unknown): void {
 
 async function bootstrap(): Promise<void> {
   try {
+  initRemoteView();
   document.addEventListener(
     "compositionstart",
     () => {

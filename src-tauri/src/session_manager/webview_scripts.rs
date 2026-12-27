@@ -2132,8 +2132,8 @@ pub(super) const DOM_PAINT_READY_JS: &str = r#"(() => {
   }
 })()"#;
 
-#[cfg(desktop)]
-pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
+#[cfg(any(desktop, feature = "server"))]
+pub(crate) const IDENTITY_PROBE_JS: &str = r#"(() => {
   try {
     const pendingHotkey = window.__maamPendingHotkey || null;
     window.__maamPendingHotkey = null;
